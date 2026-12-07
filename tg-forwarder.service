@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram to Discord forwarder (JieunTopBlast + og_moves -> #telegram-alpha)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tg-forwarder
+ExecStart=/home/ubuntu/tg-forwarder/venv/bin/python /home/ubuntu/tg-forwarder/forward.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/tg-forwarder/forward.log
+StandardError=append:/home/ubuntu/tg-forwarder/forward.log
+
+[Install]
+WantedBy=multi-user.target

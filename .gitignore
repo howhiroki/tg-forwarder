@@ -1,0 +1,9 @@
+# Secrets and runtime state — never commit these.
+config.json
+state.json
+*.session
+*.session-journal
+venv/
+__pycache__/
+forward.log
+*.bak-*/

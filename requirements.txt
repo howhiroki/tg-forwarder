@@ -1,0 +1,3 @@
+# Telethon and its dependencies (pinned to the tested versions).
+# Install with: ./venv/bin/pip install -r requirements.txt
+telethon==1.45.0
