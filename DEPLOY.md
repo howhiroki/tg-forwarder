@@ -43,7 +43,8 @@ Fill in `api_id` and `api_hash` (from https://my.telegram.org → API
 development tools), `phone` (the Telegram account subscribed to the
 channel, e.g. `+234...`), and `discord_webhook_url` (Discord → #telegram-alpha
 channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL).
-`channel` is already set to JieunTopBlast (`-1002584459162`).
+The channels to watch live in `channels.txt` (one per line, `@username` or
+`-100...` id) — add more later with `tadd @channel`, no restart needed.
 
 Check the config without connecting anywhere:
 

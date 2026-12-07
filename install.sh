@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Upgrade the live tg-forwarder on the EC2 to watch BOTH channels:
-#   @JieunTopBlast (-1002584459162) and @og_moves (-1001685334248)
+# Upgrade the live tg-forwarder on the EC2 to the channels.txt version:
+# channels are added with `tadd @channel` and picked up within 60s,
+# no restart, no reinstall (like the X Watcher's xadd).
 #
 # Run from the EC2 home directory (one command):
 #   git clone https://github.com/howhiroki/tg-forwarder.git /tmp/tg-forwarder-upgrade \
@@ -8,14 +9,17 @@
 #
 # What it does, in order:
 #   1. Backs up the existing ~/tg-forwarder to ~/tg-forwarder.bak-<timestamp>
-#   2. Checks the Telegram account is a member of BOTH channels (using the
-#      existing session — no login prompt). If it is NOT a member of a
+#   2. Checks the Telegram account is a member of BOTH seed channels (using
+#      the existing session — no login prompt). If it is NOT a member of a
 #      channel it FAILS CLEARLY, tells you the join link, and restarts
 #      NOTHING. Join the channel in Telegram, then run this again.
 #   3. Replaces forward.py (and service file) with the new version.
 #   4. Updates the live config.json to watch both channels, keeping every
 #      secret (api_id, api_hash, phone, webhook, session) untouched.
-#   5. Restarts the tg-forwarder service and shows the log lines proving
+#   5. Seeds channels.txt with @JieunTopBlast + @og_moves (only if the file
+#      doesn't exist yet — your list is never overwritten).
+#   6. Installs `tadd` so `tadd @channel` works from anywhere.
+#   7. Restarts the tg-forwarder service and shows the log lines proving
 #      both channels are being watched.
 #
 # Nothing here ever prints or uploads a secret. The private key material
@@ -61,9 +65,26 @@ cp "$REPO_DIR/requirements.txt" "$TARGET/requirements.txt"
 cp "$REPO_DIR/config.example.json" "$TARGET/config.example.json"
 cp "$REPO_DIR/tg-forwarder.service" "$TARGET/tg-forwarder.service"
 cp "$REPO_DIR/check_membership.py" "$TARGET/check_membership.py"
+cp "$REPO_DIR/tadd" "$TARGET/tadd"
+chmod +x "$TARGET/tadd"
 cp "$REPO_DIR/README.md" "$TARGET/README.md" 2>/dev/null || true
 cp "$REPO_DIR/DEPLOY.md" "$TARGET/DEPLOY.md" 2>/dev/null || true
 chmod 600 "$TARGET/forward.py" 2>/dev/null || true
+
+# --- install tadd on PATH so `tadd @channel` works from anywhere ---
+if sudo ln -sf "$TARGET/tadd" /usr/local/bin/tadd 2>/dev/null; then
+    echo "-- tadd installed: run 'tadd @channel' from anywhere"
+else
+    echo "-- (could not link /usr/local/bin/tadd — use ~/tg-forwarder/tadd instead)"
+fi
+
+# --- seed channels.txt (never overwrite an existing list) ---
+if [ ! -f "$TARGET/channels.txt" ]; then
+    cp "$REPO_DIR/channels.txt" "$TARGET/channels.txt"
+    echo "-- channels.txt seeded with @JieunTopBlast + @og_moves"
+else
+    echo "-- channels.txt already exists, left as-is"
+fi
 
 # --- update live config.json: add "channels", keep all secrets ---
 echo "-- updating $TARGET/config.json to watch both channels (secrets untouched)..."
@@ -118,4 +139,6 @@ grep -E "watching channel|logged in as|listening" "$TARGET/forward.log" | tail -
 echo ""
 echo "== done. Verify: the next post in @JieunTopBlast OR @og_moves should"
 echo "   appear in Discord #telegram-alpha within seconds, tagged @everyone."
+echo "   To add a channel later, just run:  tadd @channel"
+echo "   (picked up within 60s, no restart, no reinstall)"
 echo "   Backup of the old version: $BACKUP"

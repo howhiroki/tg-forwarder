@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# tadd — add a Telegram channel to the forwarder, like the X Watcher's xadd.
+#
+#   tadd @og_moves        add a channel by username
+#   tadd og_moves         same thing, @ optional
+#   tadd -1001685334248   add a channel by id
+#   tadd --list           show the channels currently watched
+#
+# Appends one line to channels.txt next to this script. The forwarder
+# re-reads channels.txt every 60 seconds and starts watching the new
+# channel on its own — no restart, no reinstall, no editing files.
+# The Telegram account must already be a member of the channel; if it
+# isn't, the forwarder logs a warning and picks the channel up by itself
+# once you join it.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+FILE="$DIR/channels.txt"
+
+usage() {
+    echo "usage: tadd @channel | tadd -1001234567890 | tadd --list"
+    echo "  adds the channel to channels.txt — the forwarder picks it up"
+    echo "  within 60 seconds, no restart needed."
+    exit "${1:-0}"
+}
+
+norm() {
+    # normalize one entry for comparison: strip @, lowercase usernames
+    local e="$1"
+    e="${e#@}"
+    printf '%s' "$e" | tr '[:upper:]' '[:lower:]'
+}
+
+case "${1:-}" in
+    ""|-h|--help) usage 0 ;;
+    --list)
+        if [ -f "$FILE" ]; then
+            echo "watching (from $FILE):"
+            grep -v '^\s*#' "$FILE" | grep -v '^\s*$' || echo "  (none)"
+        else
+            echo "no channels.txt yet — nothing watched from file"
+        fi
+        exit 0
+        ;;
+esac
+
+ENTRY="$1"
+if [[ "$ENTRY" =~ ^-?[0-9]+$ ]]; then
+    STORED="$ENTRY"
+elif [[ "$ENTRY" =~ ^@?[A-Za-z0-9_]{5,64}$ ]]; then
+    STORED="@${ENTRY#@}"
+else
+    echo "tadd: '$ENTRY' doesn't look like a channel (@username or -100... id)"
+    usage 1
+fi
+
+touch "$FILE"
+# dedupe: compare normalized (case-insensitive, @ ignored)
+while IFS= read -r line || [ -n "$line" ]; do
+    line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -z "$line" ] && continue
+    case "$line" in \#*) continue ;; esac
+    if [ "$(norm "$line")" = "$(norm "$ENTRY")" ]; then
+        echo "already watching $STORED — nothing to do"
+        exit 0
+    fi
+done < "$FILE"
+
+echo "$STORED" >> "$FILE"
+echo "added $STORED — forwarder will start watching it within 60 seconds, no restart"
+echo "make sure the Telegram account is a member of it first: https://t.me/${STORED#@}"

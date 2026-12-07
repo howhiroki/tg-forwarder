@@ -1,10 +1,26 @@
 # Telegram → Discord forwarder
 
-Watches **two** Telegram channels the user is subscribed to — **@JieunTopBlast
-("Jieun's Top Blasting")** and **@og_moves ("OG Moves")** — and forwards each
-new message to a Discord webhook in **#telegram-alpha**, tagged `@everyone`. Delivery is event-driven
-through Telethon, so a new post normally lands in Discord within 1–5 seconds,
-like the user's existing X watcher script.
+Watches the Telegram channels listed in `channels.txt` — currently
+**@JieunTopBlast ("Jieun's Top Blasting")** and **@og_moves ("OG Moves")** —
+and forwards each new message to a Discord webhook in **#telegram-alpha**,
+tagged `@everyone`. Delivery is event-driven through Telethon, so a new
+post normally lands in Discord within 1–5 seconds, like the user's
+existing X watcher script.
+
+## Adding a channel — just like the X Watcher's `xadd`
+
+```sh
+tadd @somechannel
+```
+
+That's it. The forwarder re-reads `channels.txt` every 60 seconds and
+starts watching the new channel on its own — **no restart, no reinstall,
+no editing files**. To stop watching one, delete its line from
+`~/tg-forwarder/channels.txt` (or `tadd --list` to see what's watched).
+The Telegram account must already be a member of the channel; if it
+isn't, the forwarder logs a warning and picks the channel up by itself
+once you join it. A newly added channel never dumps old history — it
+starts from the latest message.
 
 ## Why a user account, not a bot
 
@@ -17,6 +33,8 @@ does. Nothing is posted to Telegram; the account only reads.
 ## Files
 
 - `forward.py` — the forwarder. Listens for new messages, posts them to Discord.
+- `channels.txt` — the live channel list, one per line (`@username` or `-100...` id). This is the source of truth; the forwarder re-reads it every 60s.
+- `tadd` — helper: `tadd @channel` adds a channel to `channels.txt` (dedupes, no editing needed). Installed on PATH as `tadd` by install.sh.
 - `venv/` — Python virtualenv with Telethon 1.45.0 installed. Local test copy
   only; virtualenvs are **not portable**, so it is NOT part of the deploy
   package. The server builds its own from `requirements.txt`.
@@ -40,7 +58,8 @@ Copy `config.example.json` to `config.json` and fill in:
 | `api_id` | Telegram API id (integer) | https://my.telegram.org → API development tools |
 | `api_hash` | Telegram API hash | same page as `api_id` |
 | `phone` | The Telegram account's phone number, e.g. `+234...` | the account subscribed to the channel |
-| `channel` | `-1002584459162` (JieunTopBlast) | already filled in |
+| `channels` | seed list, e.g. `[-1002584459162, -1001685334248]` | only used when `channels.txt` doesn't exist — the file is the live list |
+| `channel` | legacy single channel | only used when neither `channels.txt` nor `channels` exists |
 | `discord_webhook_url` | Webhook for Discord channel #telegram-alpha | Discord → channel settings → Integrations → Webhooks → New Webhook → Copy Webhook URL |
 | `session_name` | `tg_session` | name of the session file (no extension) |
 | `state_file` | empty = `state.json` in this folder | optional |
@@ -84,7 +103,8 @@ machine that built this package.
 
 ## How forwarding works
 
-- The script subscribes to `NewMessage` events for the channel only.
+- The script subscribes to `NewMessage` events and forwards only messages
+  from channels in the current watch set (`channels.txt`, re-read every 60s).
 - For each new message it POSTs an X Watcher-style embed card to the Discord webhook:
   - `@everyone` as the message content
   - a card with author "Jieun's Top Blasting", title "New post — @JieunTopBlast"
@@ -103,12 +123,14 @@ machine that built this package.
 
 ## Dedupe and restarts
 
-- `state.json` stores the highest message id already forwarded.
+- `state.json` stores the highest message id already forwarded, per channel.
 - On startup the script catches up on messages posted while it was away
   (up to the last 20), oldest first, skipping anything already forwarded.
-- On the very first run it sets the baseline to the latest message instead,
+- On the very first run for a channel it sets the baseline to the latest message instead,
   so old history is never dumped into Discord.
 - A restart never re-posts an old message.
+- Removing a channel from `channels.txt` stops watching it within 60s;
+  re-adding it later resumes from where it left off (catch-up, no duplicates).
 
 ## Dry run (no credentials needed)
 

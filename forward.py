@@ -2,10 +2,14 @@
 """Telegram -> Discord forwarder (user-account watcher).
 
 Logs in as the user's OWN Telegram account with Telethon (MTProto user
-client), watches the public channels the user is subscribed to
-(@JieunTopBlast and @og_moves), and forwards each new message to a
-Discord webhook with @everyone, as fast as Telethon delivers the event
-(typically 1-5s).
+client), watches the public channels the user is subscribed to, and
+forwards each new message to a Discord webhook with @everyone, as fast
+as Telethon delivers the event (typically 1-5s).
+
+Channels live in channels.txt (one per line, @username or -100... id).
+The forwarder re-reads it every 60s: add a channel with `tadd @channel`
+and it starts watching within a minute, no restart. config.json
+"channels" is only the seed list used when channels.txt doesn't exist.
 
 This is NOT a bot: the user does not own the channels, so no bot can be
 added as admin. A user client reads any channel the account is a member of.
@@ -31,7 +35,9 @@ import uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CHANNELS_TXT = os.path.join(BASE_DIR, "channels.txt")
 DEFAULT_STATE = os.path.join(BASE_DIR, "state.json")
+RELOAD_INTERVAL = 60  # re-read channels.txt this often (seconds)
 
 # Known channels: id -> (username, display name). Display name is what
 # shows in the Discord embed author/title; the post link uses the username.
@@ -89,16 +95,109 @@ def resolve_channel(entry):
     return {"id": None, "username": username, "title": username}
 
 
-def get_channels(cfg):
-    """Channels to watch, from config.
+def channel_key(entry):
+    """Canonical key for one channel entry, for dedupe/diffing.
 
-    "channels" (list of ids and/or @usernames) wins when present;
-    otherwise falls back to the single legacy "channel" value.
+    Int ids key by id; usernames key by lowercase name without @.
     """
+    if isinstance(entry, int):
+        return ("id", entry)
+    return ("user", str(entry).lstrip("@").lower())
+
+
+def parse_channels_text(text):
+    """Parse channels.txt content.
+
+    One channel per line: @username or -100... id. Blank lines and lines
+    starting with # are ignored. Returns (entries, skipped): entries are
+    ints (ids) or username strings, deduped in first-seen order; skipped
+    is a list of lines that didn't look like a channel at all.
+    """
+    import re
+
+    entries = []
+    seen = set()
+    skipped = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if re.fullmatch(r"-?\d+", line):
+            entry = int(line)
+        elif re.fullmatch(r"@?[A-Za-z0-9_]{5,64}", line):
+            entry = line.lstrip("@")
+        else:
+            skipped.append(line)
+            continue
+        key = channel_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+    return entries, skipped
+
+
+def load_channels_file(path=None):
+    """Read channels.txt. Returns (entries, skipped), or None if no file."""
+    if path is None:
+        path = CHANNELS_TXT
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return parse_channels_text(f.read())
+
+
+def entry_identity(entry):
+    """Identity of one channel entry, for diffing the watch set.
+
+    Known channels (JieunTopBlast, og_moves) identify by their id no
+    matter whether the entry is the id or the @username, so switching
+    forms never looks like a remove+add. Unknown names identify by
+    lowercase username until they resolve.
+    """
+    ch = resolve_channel(entry)
+    if ch["id"] is not None:
+        return ("id", ch["id"])
+    return ("user", ch["username"].lower())
+
+
+def diff_channel_entries(current_keys, entries):
+    """Pure diff for the reload loop.
+
+    current_keys: set of entry_identity() for channels currently watched.
+    entries: parsed channels.txt entries.
+    Returns (added_entries, removed_keys): entries to start watching
+    (in file order, first-seen only) and keys to stop watching.
+    """
+    new_keys = {entry_identity(e) for e in entries}
+    added = [e for e in entries if entry_identity(e) not in current_keys]
+    removed = [k for k in current_keys if k not in new_keys]
+    return added, removed
+
+
+def get_channels(cfg):
+    """Channels to watch.
+
+    channels.txt is the live source of truth when it exists; otherwise
+    falls back to config "channels" (list of ids and/or @usernames), then
+    to the single legacy "channel" value.
+    """
+    loaded = load_channels_file()
+    if loaded is not None:
+        return [resolve_channel(e) for e in loaded[0]]
     entries = cfg.get("channels")
     if entries:
         return [resolve_channel(e) for e in entries]
     return [resolve_channel(cfg.get("channel", CHANNEL_ID))]
+
+
+def channels_source(cfg):
+    """Where the channel list came from, for logging/dry-run."""
+    if os.path.exists(CHANNELS_TXT):
+        return "channels.txt"
+    if cfg.get("channels"):
+        return 'config "channels"'
+    return 'config "channel"'
 
 
 def validate_config(cfg):
@@ -430,7 +529,6 @@ async def main_async(cfg):
     state_path = cfg.get("state_file") or DEFAULT_STATE
     state = load_state(state_path)
     webhook_url = cfg["discord_webhook_url"]
-    channels = get_channels(cfg)
 
     client = TelegramClient(
         session_path,
@@ -454,44 +552,108 @@ async def main_async(cfg):
     # the account's dialogs first populates the cache (the account is a
     # member of the channel); fall back to the public username if needed.
     await client.get_dialogs()
-    entities = {}  # channel id -> Telethon entity
-    for ch in channels:
+
+    # Live watch set. watched: channel id -> channel dict (from
+    # resolve_channel, with real id/title filled in). watched_keys maps a
+    # channels.txt entry key to the channel id it resolved to, so the
+    # reload loop can tell added from removed. warned: entry keys we
+    # already logged a not-a-member warning for (retried silently).
+    watched = {}
+    entities = {}
+    watched_keys = {}
+    warned = set()
+    loop = asyncio.get_running_loop()
+
+    async def is_member(entity):
+        """True if the account is a member of this channel entity."""
+        try:
+            await client(GetParticipantRequest(channel=entity, participant="me"))
+            return True
+        except (UserNotParticipantError, ValueError):
+            return False
+
+    async def watch_channel(entry):
+        """Start watching one channels.txt/config entry.
+
+        Returns the entity, or None if it can't be watched right now
+        (not a member, bad name). A failure only logs a warning — the
+        other channels keep working, and the reload loop retries it
+        every minute, so joining the channel later picks it up with no
+        restart. A brand-new channel gets its baseline set to the latest
+        message (no history dump); a channel watched before catches up
+        on messages posted while it was away.
+        """
+        key = entry_identity(entry)
+        ch = resolve_channel(entry)
         lookup = ch["id"] if ch["id"] is not None else ch["username"]
         try:
             entity = await client.get_entity(lookup)
         except ValueError:
-            entity = await client.get_entity(ch["username"])
-        # The account must be a MEMBER of the channel to receive its posts.
-        # get_entity alone succeeds for public channels even without
-        # membership, so check participation explicitly and fail loudly.
-        try:
-            await client(GetParticipantRequest(channel=entity, participant="me"))
-        except UserNotParticipantError:
-            print(
-                f"ERROR: Telegram account is NOT a member of @{ch['username']}.\n"
-                f"Join it first: https://t.me/{ch['username']}\n"
-                "Then restart the forwarder. This channel will NOT be watched.",
-                file=sys.stderr,
-            )
-            return 1
+            try:
+                entity = await client.get_entity(ch["username"])
+            except ValueError:
+                if key not in warned:
+                    warned.add(key)
+                    log.warning(
+                        "cannot find channel %s — check the name/id in "
+                        "channels.txt, skipping for now",
+                        entry,
+                    )
+                return None
+        if entity.id in watched:
+            watched_keys[key] = entity.id
+            return entity
+        if not await is_member(entity):
+            if key not in warned:
+                warned.add(key)
+                log.warning(
+                    "not a member of @%s — join it first: https://t.me/%s — "
+                    "skipping for now, will retry",
+                    ch["username"],
+                    ch["username"],
+                )
+            return None
+        warned.discard(key)
         entities[entity.id] = entity
         ch["id"] = entity.id
         ch["title"] = getattr(entity, "title", None) or ch["title"]
-        log.info(
-            "watching channel: %s (id %s)",
-            ch["title"],
-            entity.id,
-        )
+        watched[entity.id] = ch
+        watched_keys[key] = entity.id
+        log.info("watching channel: %s (id %s)", ch["title"], entity.id)
 
-    loop = asyncio.get_running_loop()
+        # Baseline / catch-up, per channel.
+        first_run = last_seen_for(state, entity.id) == 0
+        recent = await client.get_messages(entity, limit=20)
+        if first_run:
+            if recent:
+                state.setdefault("last_seen", {})[str(entity.id)] = recent[0].id
+                save_state(state_path, state)
+                log.info(
+                    "first run for %s: baseline set to msg %s, no backfill",
+                    getattr(entity, "title", entity.id),
+                    recent[0].id,
+                )
+        else:
+            missed = [
+                m for m in reversed(recent)
+                if m.id > last_seen_for(state, entity.id)
+            ]
+            if missed:
+                log.info(
+                    "catching up on %d missed message(s) in %s",
+                    len(missed),
+                    getattr(entity, "title", entity.id),
+                )
+                for m in missed:
+                    await handle(m, entity.id)
+        return entity
 
-    async def handle(msg, entity):
-        ch = next(
-            (c for c in channels if c["id"] == entity.id),
-            resolve_channel(entity.id),
-        )
+    async def handle(msg, chat_id):
+        ch = watched.get(chat_id)
+        if ch is None:
+            return
         msg_dict = describe_message(msg)
-        if msg_dict["id"] <= last_seen_for(state, entity.id):
+        if msg_dict["id"] <= last_seen_for(state, chat_id):
             return  # already forwarded (restart / duplicate delivery)
         attachment = None
         media_too_large = False
@@ -522,43 +684,72 @@ async def main_async(cfg):
             media_too_large=media_too_large,
         )
         if ok:
-            state.setdefault("last_seen", {})[str(entity.id)] = msg_dict["id"]
+            state.setdefault("last_seen", {})[str(chat_id)] = msg_dict["id"]
             save_state(state_path, state)
 
-    # Startup catch-up, per channel: forward anything posted while we were
-    # away, oldest first. On the very first run for a channel (no state
-    # yet) just set the baseline to the latest message so we never dump
-    # old history into Discord.
-    for entity in entities.values():
-        first_run = last_seen_for(state, entity.id) == 0
-        recent = await client.get_messages(entity, limit=20)
-        if first_run:
-            if recent:
-                state.setdefault("last_seen", {})[str(entity.id)] = recent[0].id
-                save_state(state_path, state)
-                log.info(
-                    "first run for %s: baseline set to msg %s, no backfill",
-                    getattr(entity, "title", entity.id),
-                    recent[0].id,
-                )
+    async def sync_channels():
+        """Re-read the channel list and apply adds/removes, no restart.
+
+        channels.txt is the source of truth when it exists, else config.
+        Added channels go through watch_channel (baseline, no history
+        dump); removed ones stop being watched.
+        """
+        loaded = load_channels_file()
+        if loaded is not None:
+            entries, skipped = loaded
+            source = "channels.txt"
         else:
-            missed = [
-                m for m in reversed(recent)
-                if m.id > last_seen_for(state, entity.id)
-            ]
-            if missed:
-                log.info(
-                    "catching up on %d missed message(s) in %s",
-                    len(missed),
-                    getattr(entity, "title", entity.id),
-                )
-                for m in missed:
-                    await handle(m, entity)
+            entries = cfg.get("channels") or [cfg.get("channel", CHANNEL_ID)]
+            skipped = []
+            source = "config"
+        if skipped:
+            log.warning(
+                "%s: skipped %d line(s) that are not a channel: %s",
+                source,
+                len(skipped),
+                ", ".join(skipped),
+            )
+        added, removed = diff_channel_entries(set(watched_keys), entries)
+        for key in removed:
+            cid = watched_keys.pop(key)
+            if cid in watched_keys.values():
+                continue  # still listed under another form (id vs @name)
+            title = watched.get(cid, {}).get("title", cid)
+            watched.pop(cid, None)
+            entities.pop(cid, None)
+            warned.discard(key)
+            log.info("stopped watching %s (removed from %s)", title, source)
+        for entry in added:
+            await watch_channel(entry)
 
-    @client.on(events.NewMessage(chats=list(entities.values())))
+    async def reload_loop():
+        while True:
+            await asyncio.sleep(RELOAD_INTERVAL)
+            try:
+                await sync_channels()
+            except Exception as e:  # noqa: BLE001 - reload must never kill the forwarder
+                log.warning("channels reload failed: %s", e)
+
+    # Startup: watch the seed list (channels.txt if present, else config).
+    log.info("channel list source: %s", channels_source(cfg))
+    for ch in get_channels(cfg):
+        await watch_channel(ch["id"] if ch["id"] is not None else ch["username"])
+    if not watched:
+        log.warning(
+            "watching NO channels right now — add one with: tadd @channel "
+            "(it will be picked up within %ds, no restart)",
+            RELOAD_INTERVAL,
+        )
+
+    # The handler is deliberately unfiltered: the watch set changes at
+    # runtime, so it checks membership in `watched` itself.
+    @client.on(events.NewMessage())
     async def on_new_message(event):
-        await handle(event.message, event.chat)
+        if event.chat_id not in watched:
+            return
+        await handle(event.message, event.chat_id)
 
+    asyncio.create_task(reload_loop())
     log.info("listening for new messages...")
     await client.run_until_disconnected()
     return 0
@@ -584,7 +775,7 @@ def dry_run():
         print("  api_id: <set>")
         print("  api_hash: <set>")
         print("  phone: <set>")
-        print("  channels:")
+        print(f"  channels (from {channels_source(cfg)}):")
         for ch in get_channels(cfg):
             print(f"    - @{ch['username']} (id {ch['id']})")
         print("  session:", cfg.get("session_name", "tg_session"))

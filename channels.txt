@@ -1,0 +1,6 @@
+# Telegram channels the forwarder watches — one per line.
+# @username or -100... id. Lines starting with # are comments.
+# Add one with: tadd @channel   (no restart — picked up within 60s)
+# Remove a line and the forwarder stops watching it within 60s.
+@JieunTopBlast
+@og_moves
