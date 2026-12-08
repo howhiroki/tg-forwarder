@@ -14,7 +14,7 @@
 # once you join it.
 set -euo pipefail
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 FILE="$DIR/channels.txt"
 
 usage() {
